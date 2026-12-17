@@ -1,4 +1,4 @@
-module personal-finance/backend
+module github.com/l-tting/moneta/backend
 
 go 1.25.11
 

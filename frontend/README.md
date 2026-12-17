@@ -1,6 +1,6 @@
 # Frontend
 
-`FinanceApp/` will hold the SwiftUI iPhone app (Phase 3): MVVM with domain and data layers,
+`Moneta/` will hold the SwiftUI iPhone app (Phase 3): MVVM with domain and data layers,
 GRDB/SQLite for offline-first storage, URLSession + async/await networking, and Keychain and
 Face ID for security.
 

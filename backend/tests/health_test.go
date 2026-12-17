@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"personal-finance/backend/internal/config"
-	"personal-finance/backend/internal/platform/database"
-	"personal-finance/backend/internal/server"
+	"github.com/l-tting/moneta/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/platform/database"
+	"github.com/l-tting/moneta/backend/internal/server"
 )
 
 func TestReadinessAgainstRealDatabase(t *testing.T) {
@@ -26,7 +26,7 @@ func TestReadinessAgainstRealDatabase(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	pool, err := database.Connect(ctx, config.DatabaseConfig{URL: url, MaxConns: 2, ConnectTimeout: 5 * time.Second}, "finance-e2e")
+	pool, err := database.Connect(ctx, config.DatabaseConfig{URL: url, MaxConns: 2, ConnectTimeout: 5 * time.Second}, "moneta-e2e")
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}

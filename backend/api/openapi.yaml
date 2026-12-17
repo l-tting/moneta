@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Personal Finance API
+  title: Moneta API
   version: 0.1.0
   description: |
     Shared API contract for the backend and all clients (iOS, macOS, web).

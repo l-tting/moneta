@@ -9,7 +9,7 @@ import (
 
 	"github.com/golang-migrate/migrate/v4"
 
-	"personal-finance/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/config"
 )
 
 // testDatabaseURL returns the integration-test database or skips the test.
@@ -27,7 +27,7 @@ func TestConnect(t *testing.T) {
 	url := testDatabaseURL(t)
 	ctx := context.Background()
 
-	pool, err := Connect(ctx, config.DatabaseConfig{URL: url, MaxConns: 2, ConnectTimeout: 5 * time.Second}, "finance-test")
+	pool, err := Connect(ctx, config.DatabaseConfig{URL: url, MaxConns: 2, ConnectTimeout: 5 * time.Second}, "moneta-test")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -40,8 +40,8 @@ func TestConnect(t *testing.T) {
 	if tz != "UTC" {
 		t.Errorf("session TimeZone = %q, want UTC", tz)
 	}
-	if app != "finance-test" {
-		t.Errorf("application_name = %q, want finance-test", app)
+	if app != "moneta-test" {
+		t.Errorf("application_name = %q, want moneta-test", app)
 	}
 }
 

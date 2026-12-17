@@ -1,78 +1,110 @@
 # Software Design Document
 
-## 1. Architecture overview
+Detailed design of Moneta's modules and conventions. System context and component interactions
+are in [ARCHITECTURE.md](ARCHITECTURE.md). Approved decisions and their rationale are in
+[DECISIONS.md](DECISIONS.md), cited here by ID. The schema is in [ERD.md](ERD.md).
 
-One deployable Go **modular monolith** backed by **PostgreSQL**, serving a REST API under
-`/api/v1` to an offline-first SwiftUI iPhone app (Mac and web clients later). Background work
-runs in a separate worker process from the same codebase, using a PostgreSQL-backed job queue
-(Phase 6/7). There is no Redis, Kafka or Kubernetes until a demonstrated need justifies one.
-
-```
-iPhone (SwiftUI + GRDB) ──HTTPS──▶ Cloudflare ─▶ Nginx ─▶ api (Go) ─┐
-                                                          worker (Go)┴─▶ PostgreSQL
-```
-
-## 2. Backend layout
+## 1. Backend layout
 
 ```
 backend/
-├── cmd/api          HTTP server entry point (wiring only)
-├── cmd/migrate      Schema migration CLI (embedded migrations)
-├── cmd/worker       Background jobs (later)
+├── cmd/api          HTTP server entry point (wiring only)                  [Implemented]
+├── cmd/migrate      Schema migration CLI, embedded migrations (D4, D5)     [Implemented]
+├── cmd/worker       Background jobs (A5)                                   [Planned]
 ├── internal/
-│   ├── config       Env-based configuration + validation
-│   ├── server       HTTP transport: routing, middleware, error envelope, health
-│   ├── platform/    Cross-cutting infrastructure
-│   │   ├── database   pgx pool, migrations
-│   │   └── logging    slog setup
-│   ├── store        sqlc-generated queries (Phase 2+)
-│   └── <domain>/    accounts, ledger, transactions, … (added as implemented)
-├── db/migrations    Versioned SQL (source of truth for schema; also sqlc's schema input)
-├── db/queries       Hand-written SQL for sqlc
-├── api/openapi.yaml API contract
+│   ├── config       Env-based configuration and validation (D3)           [Implemented]
+│   ├── server       HTTP transport: routing, middleware, errors, health   [Implemented]
+│   ├── platform/    Cross-cutting infrastructure (D16)
+│   │   ├── database   pgx pool, migrator                                   [Implemented]
+│   │   └── logging    slog setup (D2)                                      [Implemented]
+│   ├── store        sqlc-generated queries (D13)                           [Planned, Phase 2]
+│   └── <domain>/    accounts, ledger, transactions, categories, …         [Planned]
+├── db/migrations    Versioned SQL: schema source of truth and sqlc input
+├── db/queries       Hand-written SQL for sqlc                              [Empty]
+├── api/openapi.yaml API contract (A4)
 ├── deployments/     Compose files, Postgres init scripts
 ├── configs/         Environment templates
-└── tests/           End-to-end tests
+└── tests/           End-to-end tests (real HTTP stack + real PostgreSQL)
 ```
 
-**Layering inside a domain module** (from Phase 2):
-`HTTP handler (decode/validate/encode) → service (business rules, transactions) → repository (SQL via sqlc)`.
-Handlers contain no business logic, and services contain no SQL. Dependencies are passed in through
-constructors, and interfaces are defined only where a second implementation or a test fake exists.
+The domain modules planned in the brief are auth, users, accounts, transactions, ledger,
+categories, budgets, savings, investments, debts, assets, liabilities, recurring, currencies,
+reports, notifications, sync and audit. Each directory is created only when its module is
+implemented (D16).
 
-Domain module directories are created as each module is implemented, not as empty placeholders.
+## 2. Layering inside a domain module (from Phase 2)
 
-## 3. Design decisions
+`HTTP handler → service → repository`
 
-Decisions made during implementation. They change only by explicit agreement.
+| Layer | Does | Does not |
+|-------|------|----------|
+| Handler | Decode and validate input, call the service, encode the response or error envelope | Contain business rules or SQL |
+| Service | Business rules, authorization, DB transaction boundaries, posting to the ledger | Import `net/http`, write SQL |
+| Repository | Run sqlc queries and map rows to domain types | Make business decisions |
 
-| # | Decision | Rationale |
-|---|----------|-----------|
-| D1 | Standard library `net/http` router (Go 1.22+ patterns) | Method and path-parameter routing are built in, so no framework dependency is needed |
-| D2 | `log/slog` for structured logging; text in dev, JSON elsewhere | Standard library, structured, and easy to ship to any log backend later |
-| D3 | Environment-variable config, validated at startup, all errors reported at once | 12-factor; works with Docker Compose secrets; no config framework |
-| D4 | golang-migrate as a library with **embedded** migrations, run by `cmd/migrate` | A binary always carries the schema it was tested with; one toolchain; no CLI install |
-| D5 | Migrations never run implicitly on API startup | Schema changes on financial data must be deliberate, observable deployment steps |
-| D6 | PostgreSQL 18 | Native `uuidv7()`: time-ordered UUID keys keep B-tree indexes on append-heavy ledger tables compact |
-| D7 | Every DB session uses `timezone=UTC`; timestamps are `timestamptz` | Correctness never depends on server locale; clients localise for display |
-| D8 | Uniform error envelope `{"error":{"code","message","request_id"}}` | Clients branch on stable `code`; `request_id` links a user report to server logs |
-| D9 | `/healthz` (liveness, no deps) and `/readyz` (DB check), unversioned | A DB outage must not cause restarts of a healthy process; ops endpoints are not part of the client API |
-| D10 | Request IDs: honour well-formed inbound `X-Request-ID`, else generate | Correlates Nginx and app logs; validation prevents log injection |
-| D11 | Access logs record method, path, status and duration only; never query strings, headers or bodies | These may carry financial data or tokens |
-| D12 | Explicit HTTP server timeouts + graceful shutdown | Protects against slow-client exhaustion; lets in-flight DB transactions complete |
-| D13 | sqlc generates into a single `internal/store` package (pgx/v5) | One generated package avoids cross-module duplication; domain repositories wrap it |
-| D14 | Local dev ports: Postgres `127.0.0.1:15432`, API `127.0.0.1:8090` | Avoids collisions with other local projects; loopback-only binding |
-| D15 | Integration tests use a separate `finance_test` database and are opt-in via `TEST_DATABASE_URL` | `go test ./...` works anywhere; tests can't damage dev data |
+Dependencies are passed through constructors. Interfaces are defined by the consumer, and only
+where there is a second implementation or a test fake (for example, `server.Pinger`).
 
-## 4. Financial core design (Phase 2, to be detailed)
+## 3. HTTP conventions [Implemented]
 
-Principles already fixed by the requirements:
+- **Routing:** `net/http` mux with method patterns (D1). Client routes go under `/api/v1/…`; ops
+  routes are unversioned (D9).
+- **Middleware order** (outermost first): request ID (D10) → access log (D11) → panic recovery → mux.
+- **Errors:** every error uses `{"error":{"code","message","request_id"}}` (D8). `code` is stable,
+  `message` is not, and internal details never reach clients.
+- **Timeouts:** ReadHeader 5 s, Read 15 s, Write 30 s, Idle 60 s, MaxHeaderBytes 1 MiB, and a
+  graceful shutdown window (`HTTP_SHUTDOWN_TIMEOUT`, default 15 s) (D12).
+- **Health:** `GET /healthz` always returns 200 while the process serves. `GET /readyz` pings the
+  DB within 2 s and returns 200 or 503 (D9).
 
-- Money is stored as `bigint` minor units, with a currency code on every amount. Floats are never used.
-- Double-entry ledger: journal entries with ≥2 ledger lines; debits = credits in base currency
-  (KES), enforced by the database as well as the service.
-- Ledger rows are append-only. Corrections are reversal entries.
-- Cached account balances are updated in the same DB transaction as the ledger lines.
-- Foreign-currency lines keep the original amount + currency + exchange-rate snapshot.
+Planned for Phase 2+: request-body size limits, JSON decoding that rejects unknown fields, a
+validation error format with per-field details, and idempotency-key handling on financial writes.
 
-The schema design for this goes into [ERD.md](ERD.md) before any code is written.
+## 4. Configuration and logging [Implemented]
+
+- `config.Load()` reads environment variables, applies defaults, validates them, and returns every
+  error at once (D3). Variables are listed in
+  [DEVELOPMENT-GUIDE.md](DEVELOPMENT-GUIDE.md#configuration).
+- `DATABASE_URL` holds credentials and is never logged. pgx redacts passwords in parse errors.
+- Logging uses `slog`: text format in development, JSON elsewhere (D2).
+
+## 5. Database access [Implemented: connectivity; Planned: queries]
+
+- `database.Connect` builds a pgx pool with `MaxConns`, connect timeout, `timezone=UTC` (D7) and
+  `application_name`, then pings so startup fails fast.
+- `database.NewMigrator` / `MigrateUp` run the migrations embedded via `db/migrations/embed.go`
+  (D4). Closing the migrator also closes its `*sql.DB`.
+- Queries will be written in `db/queries/*.sql` and generated into `internal/store` with sqlc
+  (D13, `make sqlc`). This is not yet exercised.
+
+## 6. Financial core design (Phase 2: design in progress)
+
+Fixed by approved decisions:
+
+- Amounts are `bigint` minor units plus a currency code, never floats (A7).
+- Every journal entry has ≥ 2 ledger lines with debits = credits in base currency KES (A6, A8).
+- Ledger rows are append-only. Corrections are reversal entries (A9).
+- Cached account balances are updated in the same DB transaction as the ledger lines (A6).
+- Foreign-currency lines keep the original amount, currency and rate snapshot (A7).
+- Transfers are not income or expense; fees are separate expenses (SRD FI-3).
+- Scheduled items are not posted until confirmed (A10).
+
+Open design questions for the ERD review are tracked in [ERD.md §3](ERD.md#3-phase-2-design-open-questions).
+
+## 7. Testing design [Implemented]
+
+| Level | Location | Needs DB | Run with |
+|-------|----------|----------|----------|
+| Unit | next to code (`*_test.go`) | No | `make test` |
+| Integration | `internal/platform/database` | Yes (`moneta_test`) | `make test-integration` |
+| End-to-end | `backend/tests/` | Yes | `make test-integration` |
+
+Integration tests skip unless `TEST_DATABASE_URL` is set (D15) and run serially (`-p 1`) because
+they share one database. Every migration must pass `TestMigrationsRoundTrip` (up → down to zero →
+up). From Phase 2, financial integrity rules get tests at both the DB-constraint and service level.
+
+## 8. iPhone app design [Planned, Phase 3]
+
+SwiftUI + MVVM with separate Views, ViewModels, domain models, use cases, repository protocols
+and implementations, local (GRDB) and remote (URLSession) data sources, and a sync engine (A11, A12).
+Target folder layout: `frontend/Moneta/{App,Core,Domain,Data,Features,Shared,Resources}`.

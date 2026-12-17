@@ -20,8 +20,8 @@ import (
 
 	"github.com/golang-migrate/migrate/v4"
 
-	"personal-finance/backend/internal/config"
-	"personal-finance/backend/internal/platform/database"
+	"github.com/l-tting/moneta/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/platform/database"
 )
 
 func main() {

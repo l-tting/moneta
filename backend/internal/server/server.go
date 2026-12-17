@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"personal-finance/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/config"
 )
 
 // Deps are the collaborators the HTTP layer needs. It grows as domain modules

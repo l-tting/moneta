@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"personal-finance/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/config"
 )
 
 // Connect creates a connection pool and verifies the database is reachable.

@@ -10,7 +10,7 @@ import (
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 
-	"personal-finance/backend/db/migrations"
+	"github.com/l-tting/moneta/backend/db/migrations"
 )
 
 // NewMigrator returns a golang-migrate instance using the SQL migrations

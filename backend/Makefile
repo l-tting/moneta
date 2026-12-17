@@ -33,7 +33,7 @@ db-reset: ## Destroy local PostgreSQL data and start fresh
 
 .PHONY: db-psql
 db-psql: ## Open psql against the dev database
-	$(COMPOSE) exec postgres psql -U finance -d finance
+	$(COMPOSE) exec postgres psql -U moneta -d moneta
 
 .PHONY: migrate-up
 migrate-up: ## Apply all pending migrations

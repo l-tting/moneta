@@ -2,16 +2,16 @@
 #
 # Credentials here are for local development only. Staging and production use
 # separate compose files and secrets that are never committed.
-name: finance-dev
+name: moneta-dev
 
 services:
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: finance
-      POSTGRES_PASSWORD: finance_dev_password
-      POSTGRES_DB: finance
+      POSTGRES_USER: moneta
+      POSTGRES_PASSWORD: moneta_dev_password
+      POSTGRES_DB: moneta
     ports:
       # Bound to loopback only, and to 15432 so it never collides with a
       # native PostgreSQL or other projects' databases.
@@ -22,7 +22,7 @@ services:
       - pgdata:/var/lib/postgresql
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U finance -d finance"]
+      test: ["CMD-SHELL", "pg_isready -U moneta -d moneta"]
       interval: 5s
       timeout: 3s
       retries: 10

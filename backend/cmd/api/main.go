@@ -11,10 +11,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"personal-finance/backend/internal/config"
-	"personal-finance/backend/internal/platform/database"
-	"personal-finance/backend/internal/platform/logging"
-	"personal-finance/backend/internal/server"
+	"github.com/l-tting/moneta/backend/internal/config"
+	"github.com/l-tting/moneta/backend/internal/platform/database"
+	"github.com/l-tting/moneta/backend/internal/platform/logging"
+	"github.com/l-tting/moneta/backend/internal/server"
 )
 
 func main() {
@@ -36,7 +36,7 @@ func run() error {
 	logger := logging.New(os.Stdout, cfg.Log.Level, cfg.Log.Format)
 	slog.SetDefault(logger)
 
-	pool, err := database.Connect(ctx, cfg.Database, "finance-api")
+	pool, err := database.Connect(ctx, cfg.Database, "moneta-api")
 	if err != nil {
 		return err
 	}

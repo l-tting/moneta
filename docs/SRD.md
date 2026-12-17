@@ -1,4 +1,4 @@
-# Software Requirements Document
+# Software Requirements Document: Moneta
 
 Condensed from the master project brief. Requirement IDs are cited in code, tests and reviews.
 
@@ -123,8 +123,11 @@ verification and rollback. Costs stay low.
 
 ## 5. Phases
 
-1. **Foundation:** repo, Go backend, PostgreSQL, Compose, migrations, config, logging, health, tests.
-2. **Core financial engine:** accounts, categories, transactions, ledger, transfers, balances, integrity tests.
+Acceptance criteria and live status are in [ROADMAP.md](ROADMAP.md) and
+[IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md).
+
+1. **Backend Foundation:** repo, Go backend, PostgreSQL, Compose, migrations, config, logging, health, tests.
+2. **Financial Database and Ledger** (core financial engine): accounts, categories, transactions, ledger, transfers, balances, integrity tests.
 3. **iPhone foundation:** SwiftUI project, navigation, design system, GRDB, API client, auth, basic screens.
 4. **Dashboard and transactions:** dashboard, recording, history, search, offline recording.
 5. **Savings, investments and net worth.**

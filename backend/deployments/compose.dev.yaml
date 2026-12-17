@@ -1,0 +1,31 @@
+# Local development infrastructure. Run via `make db-up` from backend/.
+#
+# Credentials here are for local development only. Staging and production use
+# separate compose files and secrets that are never committed.
+name: finance-dev
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: finance
+      POSTGRES_PASSWORD: finance_dev_password
+      POSTGRES_DB: finance
+    ports:
+      # Bound to loopback only, and to 15432 so it never collides with a
+      # native PostgreSQL or other projects' databases.
+      - "127.0.0.1:15432:5432"
+    volumes:
+      # PostgreSQL 18 images keep data under a versioned subdirectory of
+      # /var/lib/postgresql, so mount the parent.
+      - pgdata:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finance -d finance"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

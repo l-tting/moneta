@@ -1,0 +1,14 @@
+# sqlc reads the migration files as the schema and generates type-safe Go for
+# the SQL in db/queries. First used in Phase 2 when domain tables and queries
+# are added; until then `make sqlc` has nothing to generate.
+version: "2"
+sql:
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries
+    gen:
+      go:
+        package: store
+        out: internal/store
+        sql_package: pgx/v5
+        emit_empty_slices: true

@@ -1,0 +1,21 @@
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Secrets — never commit real environment files
+.env
+.env.*
+!.env.example
+
+# Backend
+backend/bin/
+backend/coverage.out
+*.test
+
+# iOS / Xcode
+frontend/**/xcuserdata/
+frontend/**/DerivedData/
+frontend/**/*.xcuserstate
+frontend/**/.build/

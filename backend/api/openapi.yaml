@@ -1,0 +1,87 @@
+openapi: 3.1.0
+info:
+  title: Personal Finance API
+  version: 0.1.0
+  description: |
+    Shared API contract for the backend and all clients (iOS, macOS, web).
+
+    Conventions:
+    - Client endpoints are versioned under `/api/v1`.
+    - Operational endpoints (`/healthz`, `/readyz`) are unversioned.
+    - Every response carries an `X-Request-ID` header. Clients may send one;
+      well-formed values (≤64 chars of `[A-Za-z0-9._-]`) are echoed back.
+    - All errors use the `ErrorResponse` envelope.
+    - Monetary amounts are integers in currency minor units (never floats).
+servers:
+  - url: http://127.0.0.1:8090
+    description: Local development
+
+paths:
+  /healthz:
+    get:
+      operationId: getLiveness
+      summary: Liveness probe
+      description: Returns 200 whenever the process is serving HTTP. Does not check dependencies.
+      tags: [operations]
+      responses:
+        "200":
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example: { status: ok }
+
+  /readyz:
+    get:
+      operationId: getReadiness
+      summary: Readiness probe
+      description: Returns 200 when the API can serve traffic (PostgreSQL reachable), 503 otherwise.
+      tags: [operations]
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example: { status: ok, checks: { database: ok } }
+        "503":
+          description: A dependency is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example: { status: unavailable, checks: { database: unavailable } }
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, unavailable]
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [ok, unavailable]
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable error code (e.g. not_found, internal_error).
+            message:
+              type: string
+              description: Human-readable description. Not stable; do not parse.
+            request_id:
+              type: string

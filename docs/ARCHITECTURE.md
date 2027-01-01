@@ -111,8 +111,10 @@ POST /api/v1/transactions
            COMMIT  (any failure → full rollback)
 ```
 
-How the balance invariant is enforced at the database level (constraint triggers, deferred
-checks and so on) is an open item for the ERD review.
+*Proposed, pending review:* the database enforces the balance invariant when an entry moves from
+`draft` to `posted`, and the posting trigger updates the balance cache. Deferred constraint
+triggers check transaction ↔ journal consistency at `COMMIT`. See
+[ERD.md §7](ERD.md#7-integrity-enforcement).
 
 ### 4.4 Offline sync [Planned, Phase 7; groundwork in Phase 4]
 

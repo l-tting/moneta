@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<!-- Plain HTTP to localhost and .local hosts (simulator, local dev). -->
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+		<!-- MVP dev builds also talk HTTP to the Mac's raw LAN IP (e.g. 192.168.1.20),
+		     which NSAllowsLocalNetworking does not cover. Remove before any
+		     production/TestFlight build; production uses HTTPS (A14). -->
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Moneta connects to your Moneta server on the local network.</string>
+</dict>
+</plist>

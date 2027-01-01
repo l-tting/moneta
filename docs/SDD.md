@@ -89,7 +89,8 @@ Fixed by approved decisions:
 - Transfers are not income or expense; fees are separate expenses (SRD FI-3).
 - Scheduled items are not posted until confirmed (A10).
 
-Open design questions for the ERD review are tracked in [ERD.md §3](ERD.md#3-phase-2-design-open-questions).
+The proposed schema, integrity triggers and posting flows are in [ERD.md](ERD.md) §3–§16 (awaiting
+review; review points in [§15](ERD.md#15-issues-for-review)).
 
 ## 7. Testing design [Implemented]
 

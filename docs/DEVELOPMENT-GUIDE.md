@@ -63,6 +63,12 @@ the process, and all problems are reported at once.
 | `DB_CONNECT_TIMEOUT` | `5s` | Startup ping / dial timeout |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
 | `LOG_FORMAT` | `text` in development, else `json` | |
+| `AUTH_TOKEN_SECRET` | *required* | ≥32 bytes; signs access tokens. The `.env.example` placeholder is refused outside development. Generate with `openssl rand -base64 48`. Not needed by `cmd/migrate` |
+| `AUTH_ACCESS_TOKEN_TTL` | `15m` | Access-token lifetime |
+| `AUTH_REFRESH_TOKEN_TTL` | `720h` | Refresh-token lifetime; ≤ session TTL |
+| `AUTH_SESSION_TTL` | `2160h` | Absolute session lifetime (refresh never extends it) |
+| `AUTH_RATE_LIMIT_PER_IP` / `AUTH_RATE_LIMIT_PER_EMAIL` / `AUTH_RATE_LIMIT_WINDOW` | `100` / `10` / `15m` | In-memory login/register throttling (single process) |
+| `HTTP_TRUST_PROXY` | `false` | Use the last `X-Forwarded-For` entry as client IP (only behind Nginx) |
 | `TEST_DATABASE_URL` | — | Enables integration tests |
 
 ## Migrations

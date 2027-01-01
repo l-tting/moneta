@@ -11,11 +11,11 @@ starts.
 | Phase | Name | Status |
 |-------|------|--------|
 | 1 | Backend Foundation | ✅ Complete |
-| 2 | Financial Database and Ledger | 🟡 In progress: ERD design |
+| 2 | Financial Database and Ledger | 🟡 In progress: ERD drafted, awaiting review |
 | 3 | iPhone Application Foundation | Planned |
 | 4 | Dashboard and Transaction Management | Planned |
-| 5 | Savings, Investments and Net Worth | Planned |
-| 6 | Advanced Financial Management | Planned |
+| 5 | Savings, Investments and Net Worth | 🟡 Manual investments and net worth delivered early (D30–D33); savings, assets and liabilities planned |
+| 6 | Advanced Financial Management | 🟡 Monthly recurring expenses delivered early (D34–D37); budgets, debts, reports planned |
 | 7 | Synchronization and Infrastructure Hardening | Planned |
 | 8 | Intelligent Assistant and Extended Platforms | Planned |
 
@@ -50,7 +50,7 @@ the SRD.
 
 **Proposed acceptance criteria:**
 
-- [ ] ERD for the ledger and core financial tables designed and reviewed ([ERD.md §3](ERD.md#3-phase-2-design-open-questions)).
+- [ ] ERD for the ledger and core financial tables designed and reviewed ([ERD.md](ERD.md); drafted 2026-12-17, review pending).
 - [ ] Migrations for core tables, each passing the up/down round-trip test.
 - [ ] The database rejects unbalanced journal entries (constraint-level test).
 - [ ] Ledger rows are append-only; corrections use reversals (test).

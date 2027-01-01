@@ -1,0 +1,11 @@
+DROP FUNCTION IF EXISTS journal_check_reversal(journal_entries);
+DROP TABLE IF EXISTS journal_lines;
+DROP TABLE IF EXISTS journal_entries;
+DROP FUNCTION IF EXISTS journal_lines_validate();
+DROP FUNCTION IF EXISTS journal_lines_guard();
+DROP FUNCTION IF EXISTS journal_entries_apply_balances();
+DROP FUNCTION IF EXISTS journal_entries_before_delete();
+DROP FUNCTION IF EXISTS journal_entries_before_update();
+DROP FUNCTION IF EXISTS journal_entries_before_insert();
+DROP TYPE IF EXISTS journal_entry_status;
+DROP TYPE IF EXISTS journal_entry_kind;

@@ -7,7 +7,12 @@ import (
 	"time"
 )
 
+const testSecret = "0123456789abcdef0123456789abcdef-test"
+
 func envFrom(m map[string]string) func(string) (string, bool) {
+	if _, ok := m["AUTH_TOKEN_SECRET"]; !ok {
+		m["AUTH_TOKEN_SECRET"] = testSecret
+	}
 	return func(k string) (string, bool) {
 		v, ok := m[k]
 		return v, ok
@@ -88,5 +93,32 @@ func TestLoadRejectsInvalidDuration(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "HTTP_SHUTDOWN_TIMEOUT") {
 		t.Fatalf("expected HTTP_SHUTDOWN_TIMEOUT error, got %v", err)
+	}
+}
+
+func TestAuthConfig(t *testing.T) {
+	cfg, err := load(envFrom(map[string]string{"DATABASE_URL": "postgres://x"}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	a := cfg.Auth
+	if string(a.TokenSecret) != testSecret || a.AccessTokenTTL != 15*time.Minute ||
+		a.RefreshTokenTTL != 720*time.Hour || a.SessionTTL != 2160*time.Hour || a.TrustProxy {
+		t.Errorf("auth defaults wrong: %+v", a)
+	}
+
+	for name, env := range map[string]map[string]string{
+		"missing secret":         {"DATABASE_URL": "x", "AUTH_TOKEN_SECRET": ""},
+		"short secret":           {"DATABASE_URL": "x", "AUTH_TOKEN_SECRET": "short"},
+		"placeholder in prod":    {"DATABASE_URL": "x", "APP_ENV": "production", "AUTH_TOKEN_SECRET": DevTokenSecretPlaceholder},
+		"refresh beyond session": {"DATABASE_URL": "x", "AUTH_REFRESH_TOKEN_TTL": "100h", "AUTH_SESSION_TTL": "10h"},
+		"bad trust proxy":        {"DATABASE_URL": "x", "HTTP_TRUST_PROXY": "maybe"},
+	} {
+		if _, err := load(envFrom(env)); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	if _, err := load(envFrom(map[string]string{"DATABASE_URL": "x", "AUTH_TOKEN_SECRET": DevTokenSecretPlaceholder})); err != nil {
+		t.Errorf("placeholder must be allowed in development: %v", err)
 	}
 }

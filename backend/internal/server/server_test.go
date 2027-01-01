@@ -16,6 +16,8 @@ type fakePinger struct{ err error }
 
 func (f fakePinger) Ping(context.Context) error { return f.err }
 
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
 func newTestHandler(db Pinger) http.Handler {
 	return NewHandler(Deps{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),

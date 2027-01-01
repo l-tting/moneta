@@ -28,12 +28,38 @@ type Config struct {
 	HTTP     HTTPConfig
 	Database DatabaseConfig
 	Log      LogConfig
+	Auth     AuthConfig
 }
 
 type HTTPConfig struct {
 	Addr            string
 	ShutdownTimeout time.Duration
+	// TrustProxy makes the API take the client IP from X-Forwarded-For (the
+	// entry appended by the reverse proxy). Enable only behind Nginx.
+	TrustProxy bool
 }
+
+// AuthConfig configures authentication (D24).
+type AuthConfig struct {
+	// TokenSecret signs access tokens (HS256). Secret; never logged.
+	TokenSecret     []byte
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+	SessionTTL      time.Duration
+	// Rate limits for login/register within RateLimitWindow: all attempts
+	// per client IP, failed logins per email.
+	RateLimitPerIP    int
+	RateLimitPerEmail int
+	RateLimitWindow   time.Duration
+	TrustProxy        bool
+}
+
+// DevTokenSecretPlaceholder is the value shipped in configs/.env.example. It
+// is refused outside development.
+const DevTokenSecretPlaceholder = "dev-only-insecure-token-secret-change-me-0123456789"
+
+// minTokenSecretBytes is the minimum HS256 key length (256 bits).
+const minTokenSecretBytes = 32
 
 type DatabaseConfig struct {
 	// URL is a PostgreSQL connection string. It contains credentials and must
@@ -62,6 +88,7 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 		HTTP: HTTPConfig{
 			Addr:            p.str("HTTP_ADDR", ":8080"),
 			ShutdownTimeout: p.duration("HTTP_SHUTDOWN_TIMEOUT", 15*time.Second),
+			TrustProxy:      p.boolean("HTTP_TRUST_PROXY", false),
 		},
 		Database: DatabaseConfig{
 			URL:            p.required("DATABASE_URL"),
@@ -74,6 +101,27 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	case Development, Staging, Production:
 	default:
 		p.fail("APP_ENV", fmt.Errorf("must be one of development, staging, production; got %q", cfg.Env))
+	}
+
+	secret := p.required("AUTH_TOKEN_SECRET")
+	if secret != "" && len(secret) < minTokenSecretBytes {
+		p.fail("AUTH_TOKEN_SECRET", fmt.Errorf("must be at least %d bytes", minTokenSecretBytes))
+	}
+	if secret == DevTokenSecretPlaceholder && cfg.Env != Development {
+		p.fail("AUTH_TOKEN_SECRET", errors.New("the development placeholder is not allowed outside development"))
+	}
+	cfg.Auth = AuthConfig{
+		TokenSecret:       []byte(secret),
+		AccessTokenTTL:    p.duration("AUTH_ACCESS_TOKEN_TTL", 15*time.Minute),
+		RefreshTokenTTL:   p.duration("AUTH_REFRESH_TOKEN_TTL", 720*time.Hour),
+		SessionTTL:        p.duration("AUTH_SESSION_TTL", 2160*time.Hour),
+		RateLimitPerIP:    p.positiveInt("AUTH_RATE_LIMIT_PER_IP", 100),
+		RateLimitPerEmail: p.positiveInt("AUTH_RATE_LIMIT_PER_EMAIL", 10),
+		RateLimitWindow:   p.duration("AUTH_RATE_LIMIT_WINDOW", 15*time.Minute),
+		TrustProxy:        cfg.HTTP.TrustProxy,
+	}
+	if cfg.Auth.RefreshTokenTTL > cfg.Auth.SessionTTL {
+		p.fail("AUTH_REFRESH_TOKEN_TTL", errors.New("must not exceed AUTH_SESSION_TTL"))
 	}
 
 	// Human-readable logs locally, machine-parseable logs everywhere else.
@@ -136,6 +184,19 @@ func (p *parser) positiveInt(key string, def int) int {
 	return n
 }
 
+func (p *parser) boolean(key string, def bool) bool {
+	raw := p.str(key, "")
+	if raw == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		p.fail(key, fmt.Errorf("must be true or false; got %q", raw))
+		return def
+	}
+	return b
+}
+
 func (p *parser) duration(key string, def time.Duration) time.Duration {
 	raw := p.str(key, "")
 	if raw == "" {
@@ -147,4 +208,19 @@ func (p *parser) duration(key string, def time.Duration) time.Duration {
 		return def
 	}
 	return d
+}
+
+// LoadDatabase reads only the database settings. Tools such as cmd/migrate use
+// it so that they never need application secrets (least privilege).
+func LoadDatabase() (DatabaseConfig, error) {
+	p := parser{lookup: os.LookupEnv}
+	cfg := DatabaseConfig{
+		URL:            p.required("DATABASE_URL"),
+		MaxConns:       int32(p.positiveInt("DB_MAX_CONNS", 10)),
+		ConnectTimeout: p.duration("DB_CONNECT_TIMEOUT", 5*time.Second),
+	}
+	if err := errors.Join(p.errs...); err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
 }

@@ -36,12 +36,12 @@ func run(args []string) error {
 		return errors.New("usage: migrate up | down [N] | version | force V")
 	}
 
-	cfg, err := config.Load()
+	dbCfg, err := config.LoadDatabase()
 	if err != nil {
 		return err
 	}
 
-	m, err := database.NewMigrator(cfg.Database.URL)
+	m, err := database.NewMigrator(dbCfg.URL)
 	if err != nil {
 		return err
 	}

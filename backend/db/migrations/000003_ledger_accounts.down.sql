@@ -1,0 +1,14 @@
+DROP TABLE IF EXISTS categories;
+DROP FUNCTION IF EXISTS categories_guard();
+DROP TABLE IF EXISTS financial_accounts;
+DROP FUNCTION IF EXISTS financial_accounts_cascade();
+DROP FUNCTION IF EXISTS financial_accounts_guard();
+DROP TABLE IF EXISTS account_balances;
+DROP TABLE IF EXISTS ledger_accounts;
+DROP FUNCTION IF EXISTS ledger_accounts_guard();
+DROP FUNCTION IF EXISTS ledger_accounts_after_insert();
+DROP FUNCTION IF EXISTS account_balances_guard();
+DROP TABLE IF EXISTS currencies;
+DROP FUNCTION IF EXISTS currencies_guard();
+DROP TYPE IF EXISTS record_status;
+DROP TYPE IF EXISTS account_type;

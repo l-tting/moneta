@@ -8,19 +8,14 @@ import (
 	"net/http"
 	"runtime/debug"
 	"time"
+
+	"github.com/l-tting/moneta/backend/internal/httpx"
 )
-
-type ctxKey int
-
-const requestIDKey ctxKey = iota
 
 const requestIDHeader = "X-Request-ID"
 
 // RequestIDFrom returns the request ID stored in ctx, or "" if none.
-func RequestIDFrom(ctx context.Context) string {
-	id, _ := ctx.Value(requestIDKey).(string)
-	return id
-}
+func RequestIDFrom(ctx context.Context) string { return httpx.RequestIDFrom(ctx) }
 
 // requestID tags each request with an ID, honouring a well-formed inbound
 // X-Request-ID (e.g. from Nginx) so logs can be correlated across hops.
@@ -31,7 +26,7 @@ func requestID(next http.Handler) http.Handler {
 			id = newRequestID()
 		}
 		w.Header().Set(requestIDHeader, id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
+		next.ServeHTTP(w, r.WithContext(httpx.WithRequestID(r.Context(), id)))
 	})
 }
 

@@ -1,0 +1,10 @@
+DROP TRIGGER IF EXISTS journal_entries_consistency ON journal_entries;
+ALTER TABLE journal_entries DROP CONSTRAINT IF EXISTS journal_entries_transaction_fkey;
+DROP TABLE IF EXISTS transaction_lines;
+DROP TABLE IF EXISTS transactions;
+DROP FUNCTION IF EXISTS transactions_consistency_trg();
+DROP FUNCTION IF EXISTS transaction_check_consistency(uuid);
+DROP FUNCTION IF EXISTS transaction_lines_guard();
+DROP FUNCTION IF EXISTS transactions_guard();
+DROP TYPE IF EXISTS transaction_status;
+DROP TYPE IF EXISTS transaction_type;

@@ -1,20 +1,64 @@
 openapi: 3.1.0
 info:
   title: Moneta API
-  version: 0.1.0
+  version: 0.7.0
   description: |
-    Shared API contract for the backend and all clients (iOS, macOS, web).
+    Shared API contract for the backend and all clients (iOS first).
 
     Conventions:
-    - Client endpoints are versioned under `/api/v1`.
-    - Operational endpoints (`/healthz`, `/readyz`) are unversioned.
+    - Client endpoints are versioned under `/api/v1`. Operational endpoints
+      (`/healthz`, `/readyz`) are unversioned.
     - Every response carries an `X-Request-ID` header. Clients may send one;
       well-formed values (≤64 chars of `[A-Za-z0-9._-]`) are echoed back.
-    - All errors use the `ErrorResponse` envelope.
-    - Monetary amounts are integers in currency minor units (never floats).
+    - Errors always use the `ErrorResponse` envelope. Clients branch on `code`.
+    - **Money:** every amount is an integer in currency **minor units**
+      (KES cents: `150000` = KES 1,500.00). Never floats. The MVP supports
+      `KES` only.
+    - **Dates:** business dates are `YYYY-MM-DD` in the user's time zone
+      (default `Africa/Nairobi`); timestamps are RFC 3339 UTC.
+    - **Auth:** protected endpoints need `Authorization: Bearer <access_token>`.
+      Access tokens live 15 minutes; refresh with `POST /api/v1/auth/refresh`.
+    - **Request bodies** are JSON objects (≤64 KiB); unknown fields are rejected
+      with `400 invalid_json`.
+    - **Idempotency:** endpoints marked with the `Idempotency-Key` header
+      require it. Send a fresh UUID per user action and reuse it when retrying
+      the same action; the server returns the original response. Reusing a key
+      with a different body returns `422 idempotency_key_reused`.
+    - **Optimistic concurrency:** editable resources carry `version`. Updates
+      must send the version they read; a stale version returns
+      `409 version_conflict` and nothing is overwritten.
+    - API responses carry `Cache-Control: no-store`.
+    - **Ownership:** a path ID that doesn't exist or belongs to another user
+      returns `404 not_found` (a non-UUID path ID also 404s). An ID in a
+      request body that isn't the user's returns `422 validation_failed`
+      with a field detail; a malformed UUID in a body returns `400 invalid_json`.
+    - Invalid query parameters return `400 invalid_parameter`. Correcting a
+      reversed transaction returns `409 transaction_reversed`; attempting to
+      change a transaction's type returns `422 validation_failed`.
+    - **Accounts vs investments (D30):** `/accounts` covers everyday money
+      (M-Pesa, bank, cash). Investments are separate resources under
+      `/investments`; they never appear in `/accounts`, and the
+      `/transactions` create endpoint accepts everyday accounts only.
+      Investment contributions and withdrawals are `transfer` transactions
+      and valuation changes are `valuation` transactions, so they appear in
+      transaction history (filter with `account_id=<investment id>`).
 servers:
   - url: http://127.0.0.1:8090
     description: Local development
+
+tags:
+  - name: operations
+  - name: auth
+  - name: profile
+  - name: accounts
+  - name: categories
+  - name: transactions
+  - name: investments
+  - name: recurring
+  - name: dashboard
+
+security:
+  - bearerAuth: []
 
 paths:
   /healthz:
@@ -23,13 +67,13 @@ paths:
       summary: Liveness probe
       description: Returns 200 whenever the process is serving HTTP. Does not check dependencies.
       tags: [operations]
+      security: []
       responses:
         "200":
           description: Process is alive.
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/HealthResponse"
+              schema: { $ref: "#/components/schemas/HealthResponse" }
               example: { status: ok }
 
   /readyz:
@@ -38,36 +82,1193 @@ paths:
       summary: Readiness probe
       description: Returns 200 when the API can serve traffic (PostgreSQL reachable), 503 otherwise.
       tags: [operations]
+      security: []
       responses:
         "200":
           description: Ready.
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/HealthResponse"
+              schema: { $ref: "#/components/schemas/HealthResponse" }
               example: { status: ok, checks: { database: ok } }
         "503":
           description: A dependency is unavailable.
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/HealthResponse"
+              schema: { $ref: "#/components/schemas/HealthResponse" }
               example: { status: unavailable, checks: { database: unavailable } }
 
+  # ---------------------------------------------------------------- auth
+  /api/v1/auth/register:
+    post:
+      operationId: register
+      summary: Create an account with email and password and start a session
+      description: |
+        Creates the user, their default categories and ledger accounts, and a
+        session, in one database transaction. Emails are case-insensitive and
+        stored lower-cased.
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Registered and signed in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      summary: Sign in with email and password
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "401":
+          description: "`invalid_credentials`: unknown email or wrong password (indistinguishable by design)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshTokens
+      summary: Rotate the refresh token and get a new access token
+      description: |
+        Each refresh token works once. Presenting an already-used refresh token
+        is treated as theft: the whole session is revoked (`reuse_detected`)
+        and the client must sign in again.
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: New token pair. The old refresh token is now spent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "401":
+          description: "`invalid_refresh_token`: unknown, expired, reused or revoked."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      summary: Revoke the current session
+      tags: [auth]
+      responses:
+        "204": { description: Session revoked. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/auth/sessions:
+    get:
+      operationId: listSessions
+      summary: List the user's active sessions
+      tags: [auth]
+      responses:
+        "200":
+          description: Active (unrevoked, unexpired) sessions, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: "#/components/schemas/Session" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/auth/sessions/{id}:
+    delete:
+      operationId: revokeSession
+      summary: Revoke one of the user's sessions (remote logout)
+      tags: [auth]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "204": { description: Session revoked (idempotent). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ---------------------------------------------------------------- profile
+  /api/v1/me:
+    get:
+      operationId: getMe
+      summary: The signed-in user's profile
+      tags: [profile]
+      responses:
+        "200":
+          description: Profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      operationId: updateMe
+      summary: Update the profile
+      tags: [profile]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateMeRequest" }
+      responses:
+        "200":
+          description: Updated profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  # ---------------------------------------------------------------- accounts
+  /api/v1/accounts:
+    get:
+      operationId: listAccounts
+      summary: List financial accounts with current balances
+      tags: [accounts]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, archived, all], default: active }
+      responses:
+        "200":
+          description: Accounts ordered by sort_order, then name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accounts]
+                properties:
+                  accounts:
+                    type: array
+                    items: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createAccount
+      summary: Create a financial account (optionally with an opening balance)
+      description: |
+        A non-zero `opening_balance` is recorded as an `opening_balance`
+        transaction against the user's Opening balance equity ledger account,
+        so it is never counted as income.
+      tags: [accounts]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAccountRequest" }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/accounts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getAccount
+      summary: Get one account
+      tags: [accounts]
+      responses:
+        "200":
+          description: Account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateAccount
+      summary: Edit an account's descriptive fields
+      description: Kind and currency are immutable. Balances change only through transactions.
+      tags: [accounts]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateAccountRequest" }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/accounts/{id}/archive:
+    post:
+      operationId: archiveAccount
+      summary: Archive an account
+      description: |
+        Requires a zero balance (`409 account_not_empty` otherwise); transfer
+        the money out first. History is kept. Archived accounts accept no new
+        transactions.
+      tags: [accounts]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Archived.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/accounts/{id}/unarchive:
+    post:
+      operationId: unarchiveAccount
+      summary: Restore an archived account
+      tags: [accounts]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Active again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ---------------------------------------------------------------- categories
+  /api/v1/categories:
+    get:
+      operationId: listCategories
+      summary: List categories
+      tags: [categories]
+      parameters:
+        - name: kind
+          in: query
+          schema: { type: string, enum: [income, expense] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, archived, all], default: active }
+      responses:
+        "200":
+          description: Categories ordered by kind, sort_order, then name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [categories]
+                properties:
+                  categories:
+                    type: array
+                    items: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createCategory
+      summary: Create a category
+      tags: [categories]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateCategoryRequest" }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/categories/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getCategory
+      summary: Get one category
+      tags: [categories]
+      responses:
+        "200":
+          description: Category.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateCategory
+      summary: Edit a category (kind is immutable)
+      tags: [categories]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateCategoryRequest" }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/categories/{id}/archive:
+    post:
+      operationId: archiveCategory
+      summary: Archive a category (history is kept; it can't be used for new transactions)
+      tags: [categories]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Archived.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/categories/{id}/unarchive:
+    post:
+      operationId: unarchiveCategory
+      summary: Restore an archived category
+      tags: [categories]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Active again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ---------------------------------------------------------------- transactions
+  /api/v1/transactions:
+    get:
+      operationId: listTransactions
+      summary: Transaction history (newest first, cursor-paginated)
+      tags: [transactions]
+      parameters:
+        - name: type
+          in: query
+          schema: { $ref: "#/components/schemas/TransactionType" }
+        - name: status
+          in: query
+          schema: { type: string, enum: [posted, reversed, all], default: all }
+        - name: account_id
+          in: query
+          description: Transactions with any leg on this account.
+          schema: { type: string, format: uuid }
+        - name: category_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: from
+          in: query
+          description: Inclusive start date.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          description: Inclusive end date.
+          schema: { type: string, format: date }
+        - name: q
+          in: query
+          description: Case-insensitive search over description, payee and notes (1–100 chars).
+          schema: { type: string, maxLength: 100 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: cursor
+          in: query
+          description: Opaque `next_cursor` from the previous page.
+          schema: { type: string }
+      responses:
+        "200":
+          description: One page, ordered by transaction_date DESC, then id DESC.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transactions]
+                properties:
+                  transactions:
+                    type: array
+                    items: { $ref: "#/components/schemas/Transaction" }
+                  next_cursor:
+                    type: [string, "null"]
+                    description: Present when more results exist.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createTransaction
+      summary: Record income, an expense or a transfer
+      description: |
+        Posts a balanced journal entry and updates cached balances atomically.
+
+        | type | required fields | ledger effect |
+        |------|-----------------|---------------|
+        | income | account_id, category_id, amount | debit account, credit income |
+        | expense | account_id, category_id, amount | debit expense, credit account |
+        | transfer | from_account_id, to_account_id, amount; optional fee_amount (+ fee_category_id) | credit from, debit to; the fee is a separate expense paid from `from_account_id` |
+
+        Transfers never count as income or expenses (only their fee does).
+        `transaction_date` defaults to the user's today and may not be in the
+        future (`422 future_date`). Accounts and categories must be active.
+        Overdrawing an account is allowed (balances may go negative) so that
+        real-world records are never refused.
+      tags: [transactions]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTransactionRequest" }
+      responses:
+        "201":
+          description: Posted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/transactions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getTransaction
+      summary: Transaction details including its journal history
+      tags: [transactions]
+      responses:
+        "200":
+          description: Detail.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransactionDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      operationId: correctTransaction
+      summary: Correct a posted transaction
+      description: |
+        Replaces the transaction's values. The type can't change (void and
+        re-record instead). If only `description`, `payee` or `notes` change
+        there is no ledger effect. Otherwise the current journal entry is
+        **reversed** (a mirror entry dated like the original) and a new entry
+        is posted; nothing is deleted or modified in the ledger. Send every
+        field (full replacement) plus the `version` you read: an omitted
+        optional field (`payee`, `notes`, `description`, `fee_amount`) is
+        cleared, and `fee_amount: 0` removes a transfer's fee.
+        `opening_balance` transactions accept only `amount`, `transaction_date`
+        and the text fields.
+      tags: [transactions]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CorrectTransactionRequest" }
+      responses:
+        "200":
+          description: Corrected.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/transactions/{id}/reverse:
+    post:
+      operationId: reverseTransaction
+      summary: Void a posted transaction with a reversing entry
+      description: |
+        Posts a mirror journal entry and marks the transaction `reversed`
+        (terminal). Balances return to what they would be without it.
+        Reversing twice returns `409 already_reversed`.
+      tags: [transactions]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReverseTransactionRequest" }
+      responses:
+        "200":
+          description: Reversed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ---------------------------------------------------------------- investments
+  /api/v1/investments:
+    get:
+      operationId: listInvestments
+      summary: Investment totals and the list of investments
+      description: |
+        Totals cover all of the user's investments (archived ones included,
+        so realized results stay counted); `investments` is filtered by
+        `status`. For every investment and for the totals:
+        `current_value = net_contributions + gain_loss`.
+      tags: [investments]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, archived, all], default: active }
+      responses:
+        "200":
+          description: Overview.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvestmentOverview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createInvestment
+      summary: Add an investment (manual tracking)
+      description: |
+        Creates the investment and, in the same database transaction:
+        - an `initial_contribution` > 0 with `funding_account_id`: a
+          **transfer** from that everyday account (a contribution, not an
+          expense);
+        - an `initial_contribution` > 0 without it: an `opening_balance`
+          (money invested before tracking; not income);
+        - a `current_value`: a valuation record; any difference from the
+          contribution is posted as a `valuation` gain or loss.
+        All dated `investment_date` (default: today; not in the future).
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateInvestmentRequest" }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Investment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/investments/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getInvestment
+      summary: Get one investment with its figures
+      tags: [investments]
+      responses:
+        "200":
+          description: Investment.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Investment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateInvestment
+      summary: Rename an investment or change its provider
+      description: Kind and currency are immutable. The value changes only through contributions, withdrawals and valuations.
+      tags: [investments]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateAccountRequest" }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Investment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/investments/{id}/archive:
+    post:
+      operationId: archiveInvestment
+      summary: Archive an investment
+      description: Requires a zero value (`409 account_not_empty`); withdraw first. History is kept.
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Archived.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Investment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/investments/{id}/unarchive:
+    post:
+      operationId: unarchiveInvestment
+      summary: Restore an archived investment
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Active again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Investment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/investments/{id}/contributions:
+    post:
+      operationId: contributeToInvestment
+      summary: Move money from an everyday account into the investment
+      description: |
+        Records a `transfer` from `from_account_id` (an active everyday
+        account) to the investment. Not an expense; net worth is unchanged.
+        Correct or reverse it with the `/transactions` endpoints (it stays a
+        contribution: each side keeps its account class).
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvestmentMoveRequest" }
+      responses:
+        "201":
+          description: The transfer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/investments/{id}/withdrawals:
+    post:
+      operationId: withdrawFromInvestment
+      summary: Move money from the investment back to an everyday account
+      description: |
+        Records a `transfer` from the investment to `to_account_id`. Not
+        income. The amount can't exceed the current value
+        (`422 insufficient_value`).
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvestmentMoveRequest" }
+      responses:
+        "201":
+          description: The transfer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transaction" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/investments/{id}/valuations:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: listInvestmentValuations
+      summary: Valuation history, newest first
+      tags: [investments]
+      responses:
+        "200":
+          description: Every recorded valuation, including reversed ones.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [valuations]
+                properties:
+                  valuations:
+                    type: array
+                    items: { $ref: "#/components/schemas/InvestmentValuation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: valueInvestment
+      summary: Record the investment's current market value
+      description: |
+        `change = value − current value` (the ledger balance, which includes
+        every recorded contribution and withdrawal). A non-zero change posts a
+        `valuation` transaction against the user's system "Investment gains
+        and losses" account: a gain or loss, never income or a contribution.
+        A zero change is recorded in the history without posting. The date
+        defaults to today; it can't be in the future or before the
+        investment's latest recorded activity (`422 valuation_date_too_early`).
+        A valuation can't be corrected (`409 not_correctable`); reverse it
+        with `POST /transactions/{transaction_id}/reverse` and record a new
+        one. Its history row is kept with `status: reversed`.
+      tags: [investments]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvestmentValuationRequest" }
+      responses:
+        "201":
+          description: Recorded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvestmentValuation" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  # ---------------------------------------------------------------- recurring
+  /api/v1/recurring-expenses:
+    get:
+      operationId: listRecurringExpenses
+      summary: List recurring expenses
+      tags: [recurring]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, paused, removed, all], default: all }
+          description: "`all` means active and paused; removed expenses are listed only with `removed`."
+      responses:
+        "200":
+          description: Ordered by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recurring_expenses]
+                properties:
+                  recurring_expenses:
+                    type: array
+                    items: { $ref: "#/components/schemas/RecurringExpense" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createRecurringExpense
+      summary: Register a recurring expense (e.g. rent, internet, Netflix)
+      description: |
+        Registers the bill once. **No transaction is posted** and no balance
+        changes: payment records (one per month) are created as upcoming
+        obligations, and only `POST /recurring-payments/{id}/pay` records
+        actual spending. `first_month` defaults to the month of the next due
+        date (this month if the due day hasn't passed, otherwise next month);
+        it may be up to 24 months back (to record history) or 12 ahead.
+      tags: [recurring]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRecurringExpenseRequest" }
+      responses:
+        "201":
+          description: Created, with its payment records.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/recurring-expenses/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getRecurringExpense
+      summary: A recurring expense with its full payment history (newest first)
+      tags: [recurring]
+      responses:
+        "200":
+          description: Detail.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateRecurringExpense
+      summary: Edit a recurring expense
+      description: |
+        Absent fields keep their values. Unpaid payment records from the
+        current month on take the new name, amount, category and due day;
+        earlier months and paid records keep their history. Frequency,
+        currency and the first month can't change.
+      tags: [recurring]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateRecurringExpenseRequest" }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/v1/recurring-expenses/{id}/pause:
+    post:
+      operationId: pauseRecurringExpense
+      summary: Pause a recurring expense
+      description: |
+        The current month's payment stays (it may still be owed); unpaid
+        later months become `skipped` and no new months are generated.
+      tags: [recurring]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Paused.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/recurring-expenses/{id}/resume:
+    post:
+      operationId: resumeRecurringExpense
+      summary: Resume a paused recurring expense
+      description: |
+        Payments are owed again from the month of the next due date; skipped
+        months from then on become pending with the current values. Months
+        entirely within the pause stay without a payment.
+      tags: [recurring]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Active again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/recurring-expenses/{id}/remove:
+    post:
+      operationId: removeRecurringExpense
+      summary: Remove a recurring expense (soft delete)
+      description: |
+        The expense becomes `removed` (final: `409 expense_removed` on any
+        later change), generates no more payments or reminders, and its
+        unpaid payments become `cancelled` (excluded from totals; paying one
+        returns `409 payment_cancelled`). Paid payments and their expense
+        transactions are kept unchanged; nothing is deleted and no balance
+        changes.
+      tags: [recurring]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VersionRequest" }
+      responses:
+        "200":
+          description: Removed, with its kept history.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringExpenseDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/recurring-payments/upcoming:
+    get:
+      operationId: getUpcomingRecurringPayments
+      summary: Unpaid payments to remind the user about
+      description: |
+        Pending payments due from today through today + `days` of active
+        expenses with `reminders_enabled`. The iOS app schedules local
+        notifications 7 and 3 days before each due date from this list and
+        reconciles them on launch and after every change, so paid, paused,
+        removed and opted-out expenses lose their reminders.
+      tags: [recurring]
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 92, default: 45 }
+      responses:
+        "200":
+          description: Ordered by due date.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringUpcoming" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/recurring-payments:
+    get:
+      operationId: getRecurringMonth
+      summary: A month's recurring payments with totals
+      description: |
+        Missing records are generated first (idempotently), so any month from
+        an expense's first month up to 12 months ahead can be inspected.
+        Statuses: `pending`, `overdue` (pending and due before the user's
+        today; derived, never stored), `paid`, `skipped` (paused; excluded
+        from totals). A paid record whose transaction was reversed is owed
+        again. Totals: `expected` (non-skipped), `paid` (actual amounts),
+        `pending` and `overdue` (expected amounts).
+      tags: [recurring]
+      parameters:
+        - name: month
+          in: query
+          description: "`YYYY-MM`; defaults to the current month in the user's time zone."
+          schema: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+      responses:
+        "200":
+          description: Month overview, payments ordered by due date.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringMonth" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/recurring-payments/{id}/pay:
+    post:
+      operationId: payRecurringPayment
+      summary: Mark a payment as paid
+      description: |
+        Records the actual spending: posts one `expense` transaction from
+        `account_id` (an everyday account) through the ledger and links it,
+        in one database transaction. `amount` defaults to the expected
+        amount, `payment_date` to today (not in the future), `category_id` to
+        the payment's category. Retrying with the same Idempotency-Key
+        replays the result; paying again with a new key returns
+        `409 already_paid`; a skipped month returns `409 payment_skipped`.
+        Correct or reverse the payment with the `/transactions` endpoints;
+        after a reversal the month is owed again and can be paid again.
+      tags: [recurring]
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PayRecurringPaymentRequest" }
+      responses:
+        "200":
+          description: Paid.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecurringPayment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  # ---------------------------------------------------------------- dashboard
+  /api/v1/dashboard:
+    get:
+      operationId: getDashboard
+      summary: Dashboard figures for a month
+      description: |
+        All figures come from posted journal lines and cached balances.
+        `monthly_income` and `monthly_expenses` exclude transfers (FI-3)
+        (including investment contributions and withdrawals), opening balances
+        and investment valuation changes. Reversed transactions net to zero.
+
+        Balance sheet (D33): `liquid_balance` (everyday accounts) and
+        `investment_value` are separate; `total_assets` is their sum;
+        `net_worth = total_assets − total_liabilities`.
+        `available_to_spend` excludes investments.
+      tags: [dashboard]
+      parameters:
+        - name: month
+          in: query
+          description: "`YYYY-MM`; defaults to the current month in the user's time zone."
+          schema: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+      responses:
+        "200":
+          description: Dashboard.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dashboard" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated key (1–255 chars, a UUID is recommended), reused only when retrying the same action.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  responses:
+    BadRequest:
+      description: "Malformed request: `invalid_json`, `invalid_parameter`, `idempotency_key_required`, `body_too_large` (413), `unsupported_media_type` (415)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unauthorized:
+      description: "`unauthorized`: missing, invalid or expired access token, or the session was revoked."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    NotFound:
+      description: "`not_found`: doesn't exist or belongs to another user (indistinguishable by design)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Conflict:
+      description: "`version_conflict`, `email_taken`, `name_taken`, `account_not_empty`, `already_reversed`, `transaction_reversed`, `immutable_record`, `not_correctable`, `already_paid`, `payment_skipped`, `payment_cancelled`, `expense_removed`."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    ValidationFailed:
+      description: "`validation_failed` (with `details`), `future_date`, `inactive_account`, `inactive_category`, `category_kind_mismatch`, `same_account`, `unsupported_currency`, `idempotency_key_reused`, `insufficient_value`, `valuation_date_too_early`."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    RateLimited:
+      description: "`rate_limited`: too many attempts; retry after the `Retry-After` seconds."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+
   schemas:
     HealthResponse:
       type: object
       required: [status]
       properties:
-        status:
-          type: string
-          enum: [ok, unavailable]
+        status: { type: string, enum: [ok, unavailable] }
         checks:
           type: object
-          additionalProperties:
-            type: string
-            enum: [ok, unavailable]
+          additionalProperties: { type: string, enum: [ok, unavailable] }
 
     ErrorResponse:
       type: object
@@ -79,9 +1280,663 @@ components:
           properties:
             code:
               type: string
-              description: Stable machine-readable error code (e.g. not_found, internal_error).
+              description: Stable machine-readable error code.
             message:
               type: string
               description: Human-readable description. Not stable; do not parse.
             request_id:
               type: string
+              description: Matches the X-Request-ID response header; quote it in bug reports.
+            details:
+              type: array
+              description: Per-field problems for `validation_failed`.
+              items:
+                type: object
+                required: [field, message]
+                properties:
+                  field: { type: string }
+                  message: { type: string }
+
+    Money:
+      type: integer
+      format: int64
+      description: Amount in currency minor units (KES cents).
+
+    # ---- auth
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 8, maxLength: 128, description: "8–128 characters." }
+        display_name: { type: string, maxLength: 100 }
+        device_name: { type: string, maxLength: 100, description: "e.g. \"iPhone 15\"." }
+        installation_id: { type: string, format: uuid, description: Generated once per app install. }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 254 }
+        password: { type: string, maxLength: 128 }
+        device_name: { type: string, maxLength: 100 }
+        installation_id: { type: string, format: uuid }
+    RefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    AuthResponse:
+      type: object
+      required: [token_type, access_token, access_token_expires_at, refresh_token, refresh_token_expires_at, user]
+      properties:
+        token_type: { type: string, enum: [Bearer] }
+        access_token: { type: string }
+        access_token_expires_at: { type: string, format: date-time }
+        refresh_token: { type: string, description: Opaque; store in the Keychain. }
+        refresh_token_expires_at: { type: string, format: date-time }
+        user: { $ref: "#/components/schemas/User" }
+    Session:
+      type: object
+      required: [id, device_name, created_at, last_used_at, expires_at, current]
+      properties:
+        id: { type: string, format: uuid }
+        device_name: { type: string }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        current: { type: boolean, description: True for the session making this request. }
+
+    # ---- profile
+    User:
+      type: object
+      required: [id, email, display_name, base_currency, timezone, created_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: [string, "null"] }
+        display_name: { type: string }
+        base_currency: { type: string, enum: [KES] }
+        timezone: { type: string, example: Africa/Nairobi }
+        created_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    UpdateMeRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        display_name: { type: string, maxLength: 100 }
+        timezone: { type: string, description: IANA time zone name. }
+        version: { type: integer, format: int64 }
+
+    VersionRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version: { type: integer, format: int64 }
+
+    # ---- accounts
+    AccountKind:
+      type: string
+      enum: [mpesa, bank, cash]
+    Account:
+      type: object
+      required: [id, name, kind, currency, balance, status, sort_order, created_at, updated_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/AccountKind" }
+        institution: { type: [string, "null"] }
+        currency: { type: string, enum: [KES] }
+        balance: { $ref: "#/components/schemas/Money" }
+        status: { type: string, enum: [active, archived] }
+        archived_at: { type: [string, "null"], format: date-time }
+        sort_order: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    CreateAccountRequest:
+      type: object
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100, description: Unique among the user's active accounts (case-insensitive). }
+        kind: { $ref: "#/components/schemas/AccountKind" }
+        institution: { type: string, maxLength: 100 }
+        currency: { type: string, enum: [KES], default: KES }
+        opening_balance:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 0
+          default: 0
+        opening_date: { type: string, format: date, description: Defaults to the user's today; not in the future. }
+        sort_order: { type: integer, default: 0 }
+    UpdateAccountRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        institution: { type: [string, "null"], maxLength: 100 }
+        sort_order: { type: integer }
+        version: { type: integer, format: int64 }
+
+    # ---- categories
+    CategoryKind:
+      type: string
+      enum: [income, expense]
+    Category:
+      type: object
+      required: [id, name, kind, is_default, status, sort_order, created_at, updated_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/CategoryKind" }
+        icon: { type: [string, "null"], description: SF Symbol name. }
+        color: { type: [string, "null"], pattern: '^#[0-9A-Fa-f]{6}$' }
+        is_default: { type: boolean, description: Created at registration. }
+        status: { type: string, enum: [active, archived] }
+        sort_order: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    CreateCategoryRequest:
+      type: object
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60, description: Unique per kind among the user's categories (case-insensitive). }
+        kind: { $ref: "#/components/schemas/CategoryKind" }
+        icon: { type: string, maxLength: 50 }
+        color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        sort_order: { type: integer, default: 0 }
+    UpdateCategoryRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        icon: { type: [string, "null"], maxLength: 50 }
+        color: { type: [string, "null"], pattern: '^#[0-9A-Fa-f]{6}$' }
+        sort_order: { type: integer }
+        version: { type: integer, format: int64 }
+
+    # ---- transactions
+    TransactionType:
+      type: string
+      enum: [income, expense, transfer, opening_balance, valuation]
+      description: |
+        `opening_balance` is created by account or investment creation;
+        `valuation` by recording an investment valuation. Investment
+        contributions and withdrawals are `transfer`s.
+    CreateTransactionRequest:
+      type: object
+      additionalProperties: false
+      required: [type, amount]
+      properties:
+        type: { type: string, enum: [income, expense, transfer] }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 1
+          maximum: 1000000000000000
+          description: Positive principal amount.
+        currency: { type: string, enum: [KES], default: KES }
+        transaction_date: { type: string, format: date }
+        account_id: { type: string, format: uuid, description: income/expense only. }
+        category_id: { type: string, format: uuid, description: income/expense only; kind must match type. }
+        from_account_id: { type: string, format: uuid, description: transfer only. }
+        to_account_id: { type: string, format: uuid, description: transfer only; differs from from_account_id. }
+        fee_amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 0
+          description: transfer only. Paid from from_account_id, recorded as an expense.
+        fee_category_id: { type: string, format: uuid, description: "transfer only; an expense category. Defaults to the user's \"Fees and charges\" category." }
+        description: { type: string, maxLength: 500 }
+        payee: { type: string, maxLength: 200 }
+        notes: { type: string, maxLength: 5000 }
+    CorrectTransactionRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, transaction_date, version]
+      properties:
+        amount: { $ref: "#/components/schemas/Money" }
+        transaction_date: { type: string, format: date }
+        account_id: { type: string, format: uuid }
+        category_id: { type: string, format: uuid }
+        from_account_id: { type: string, format: uuid }
+        to_account_id: { type: string, format: uuid }
+        fee_amount: { $ref: "#/components/schemas/Money" }
+        fee_category_id: { type: string, format: uuid }
+        description: { type: string, maxLength: 500 }
+        payee: { type: string, maxLength: 200 }
+        notes: { type: string, maxLength: 5000 }
+        version: { type: integer, format: int64 }
+    ReverseTransactionRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version: { type: integer, format: int64 }
+        reason: { type: string, maxLength: 500, description: Recorded in the audit log. }
+    TransactionLine:
+      type: object
+      description: |
+        One leg. Exactly one of account_id / category_id is set (an
+        opening_balance's equity leg has neither). Sign convention: for an
+        account, positive = money into the account; for a category, positive
+        = income earned or expense incurred.
+      required: [line_no, amount, currency]
+      properties:
+        line_no: { type: integer }
+        account_id: { type: [string, "null"], format: uuid }
+        category_id: { type: [string, "null"], format: uuid }
+        amount: { $ref: "#/components/schemas/Money" }
+        currency: { type: string }
+    Transaction:
+      type: object
+      required: [id, type, status, transaction_date, amount, currency, description, lines, created_at, updated_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        type: { $ref: "#/components/schemas/TransactionType" }
+        status: { type: string, enum: [posted, reversed] }
+        transaction_date: { type: string, format: date }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Positive, except for `valuation`, where it is the signed change in value (negative = loss).
+        currency: { type: string, enum: [KES] }
+        account_id: { type: [string, "null"], format: uuid, description: income/expense/opening_balance/valuation. }
+        category_id: { type: [string, "null"], format: uuid, description: income/expense. }
+        from_account_id: { type: [string, "null"], format: uuid }
+        to_account_id: { type: [string, "null"], format: uuid }
+        fee_amount: { type: [integer, "null"], format: int64 }
+        fee_category_id: { type: [string, "null"], format: uuid }
+        description: { type: string }
+        payee: { type: [string, "null"] }
+        notes: { type: [string, "null"] }
+        lines:
+          type: array
+          items: { $ref: "#/components/schemas/TransactionLine" }
+        posted_at: { type: [string, "null"], format: date-time }
+        reversed_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    JournalLine:
+      type: object
+      required: [line_no, ledger_account_id, ledger_account_name, amount, currency]
+      properties:
+        line_no: { type: integer }
+        ledger_account_id: { type: string, format: uuid }
+        ledger_account_name: { type: string }
+        account_id: { type: [string, "null"], format: uuid, description: Financial account, when the ledger account belongs to one. }
+        category_id: { type: [string, "null"], format: uuid }
+        amount: { $ref: "#/components/schemas/Money", description: "Signed, debit-positive." }
+        currency: { type: string }
+    JournalEntry:
+      type: object
+      required: [id, entry_no, kind, entry_date, posted_at, lines]
+      properties:
+        id: { type: string, format: uuid }
+        entry_no: { type: integer, format: int64 }
+        kind: { type: string, enum: [standard, reversal] }
+        entry_date: { type: string, format: date }
+        posted_at: { type: string, format: date-time }
+        reverses_entry_id: { type: [string, "null"], format: uuid }
+        lines:
+          type: array
+          items: { $ref: "#/components/schemas/JournalLine" }
+    TransactionDetail:
+      allOf:
+        - $ref: "#/components/schemas/Transaction"
+        - type: object
+          required: [journal_entries]
+          properties:
+            journal_entries:
+              type: array
+              description: Every posted entry for this transaction, oldest first (original, reversals, re-posts).
+              items: { $ref: "#/components/schemas/JournalEntry" }
+
+    # ---- investments
+    InvestmentKind:
+      type: string
+      enum: [mmf, treasury_bill, treasury_bond, stock, etf, other_investment]
+    Investment:
+      type: object
+      required: [id, name, kind, institution, currency, current_value, contributions, withdrawals, net_contributions, gain_loss, last_valuation, status, sort_order, created_at, updated_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/InvestmentKind" }
+        institution: { type: [string, "null"], description: Provider, e.g. a fund manager or broker. }
+        currency: { type: string, enum: [KES] }
+        current_value:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: The investment's ledger balance.
+        contributions:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Money put in (contributions and the initial contribution).
+        withdrawals: { $ref: "#/components/schemas/Money" }
+        net_contributions:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: contributions − withdrawals.
+        gain_loss:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: current_value − net_contributions; equals the sum of posted valuation changes. Zero until a valuation is recorded.
+        last_valuation:
+          type: [object, "null"]
+          description: The latest valuation that isn't reversed.
+          required: [date, value]
+          properties:
+            date: { type: string, format: date }
+            value: { $ref: "#/components/schemas/Money" }
+        status: { type: string, enum: [active, archived] }
+        archived_at: { type: [string, "null"], format: date-time }
+        sort_order: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    InvestmentOverview:
+      type: object
+      required: [currency, total_value, total_contributions, total_withdrawals, total_net_contributions, total_gain_loss, investments]
+      properties:
+        currency: { type: string, enum: [KES] }
+        total_value: { $ref: "#/components/schemas/Money" }
+        total_contributions: { $ref: "#/components/schemas/Money" }
+        total_withdrawals: { $ref: "#/components/schemas/Money" }
+        total_net_contributions: { $ref: "#/components/schemas/Money" }
+        total_gain_loss: { $ref: "#/components/schemas/Money" }
+        investments:
+          type: array
+          items: { $ref: "#/components/schemas/Investment" }
+    CreateInvestmentRequest:
+      type: object
+      additionalProperties: false
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100, description: Unique among the user's active accounts and investments (case-insensitive). }
+        kind: { $ref: "#/components/schemas/InvestmentKind" }
+        institution: { type: string, maxLength: 100 }
+        currency: { type: string, enum: [KES], default: KES }
+        initial_contribution:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 0
+          default: 0
+        current_value:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 0
+          description: Defaults to the initial contribution. Needs an initial_contribution > 0 when > 0.
+        investment_date: { type: string, format: date, description: Defaults to today; not in the future. }
+        funding_account_id: { type: string, format: uuid, description: Everyday account the initial contribution comes from. Omit for money invested before tracking. }
+        sort_order: { type: integer, default: 0 }
+    InvestmentMoveRequest:
+      type: object
+      additionalProperties: false
+      required: [amount]
+      description: Contributions send `from_account_id`; withdrawals send `to_account_id` (an everyday account).
+      properties:
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 1
+        from_account_id: { type: string, format: uuid }
+        to_account_id: { type: string, format: uuid }
+        transaction_date: { type: string, format: date }
+        description: { type: string, maxLength: 500, description: Defaults to "Contribution to <name>" / "Withdrawal from <name>". }
+        notes: { type: string, maxLength: 5000 }
+    InvestmentValuationRequest:
+      type: object
+      additionalProperties: false
+      required: [value]
+      properties:
+        value:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 0
+          description: Current market value.
+        valuation_date: { type: string, format: date }
+        notes: { type: string, maxLength: 5000 }
+    InvestmentValuation:
+      type: object
+      required: [id, investment_id, valuation_date, value, previous_value, change, transaction_id, status, notes, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        investment_id: { type: string, format: uuid }
+        valuation_date: { type: string, format: date }
+        value: { $ref: "#/components/schemas/Money" }
+        previous_value:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: The ledger value just before this valuation.
+        change:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: value − previous_value (signed).
+        transaction_id: { type: [string, "null"], format: uuid, description: The `valuation` transaction; null when change is 0. }
+        status: { type: string, enum: [active, reversed] }
+        notes: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+
+    # ---- recurring
+    RecurringExpense:
+      type: object
+      required: [id, name, amount, currency, category_id, frequency, due_day, start_month, status, paused_at, removed_at, notes, reminders_enabled, reminder_days, default_account_id, next_payment, created_at, updated_at, version]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        amount: { $ref: "#/components/schemas/Money" }
+        currency: { type: string, enum: [KES] }
+        category_id: { type: string, format: uuid, description: An expense category. }
+        frequency: { type: string, enum: [monthly], description: More frequencies may be added later. }
+        due_day: { type: integer, minimum: 1, maximum: 31, description: "Day of the month; shorter months use their last day." }
+        start_month: { type: string, example: "2026-12" }
+        status: { type: string, enum: [active, paused, removed] }
+        paused_at: { type: [string, "null"], format: date-time }
+        removed_at: { type: [string, "null"], format: date-time }
+        notes: { type: [string, "null"] }
+        reminders_enabled: { type: boolean, description: "True when any reminder is chosen (reminder_days not empty)." }
+        reminder_days:
+          type: array
+          items: { type: integer, enum: [7, 3] }
+          description: Reminders chosen, in days before each due date (7 before 3; empty = none).
+        default_account_id:
+          type: [string, "null"]
+          format: uuid
+          description: "Default \"Paid from\" everyday account (D42). A preference used to preselect the account when paying; it never posts anything. Null when none was chosen."
+        next_payment:
+          type: [object, "null"]
+          description: The earliest unpaid, non-skipped payment.
+          required: [id, due_date, expected_amount, status]
+          properties:
+            id: { type: string, format: uuid }
+            due_date: { type: string, format: date }
+            expected_amount: { $ref: "#/components/schemas/Money" }
+            status: { type: string, enum: [pending, overdue] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        version: { type: integer, format: int64 }
+    RecurringExpenseDetail:
+      allOf:
+        - $ref: "#/components/schemas/RecurringExpense"
+        - type: object
+          required: [payments]
+          properties:
+            payments:
+              type: array
+              items: { $ref: "#/components/schemas/RecurringPayment" }
+    RecurringPayment:
+      type: object
+      description: |
+        One month's payment. `name`, `expected_amount`, `category_id` and
+        `due_date` are a snapshot taken when the month was generated. The
+        paid fields come from the linked expense transaction (so they reflect
+        its corrections) and are null unless `status` is `paid`.
+      required: [id, recurring_expense_id, name, month, due_date, expected_amount, currency, category_id, status, paid_amount, payment_date, account_id, transaction_id, version]
+      properties:
+        id: { type: string, format: uuid }
+        recurring_expense_id: { type: string, format: uuid }
+        name: { type: string }
+        month: { type: string, example: "2027-01" }
+        due_date: { type: string, format: date }
+        expected_amount: { $ref: "#/components/schemas/Money" }
+        currency: { type: string, enum: [KES] }
+        category_id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending, overdue, paid, skipped, cancelled]
+          description: "`skipped`: paused; `cancelled`: the expense was removed. Both are excluded from totals." 
+        paid_amount: { type: [integer, "null"], format: int64 }
+        payment_date: { type: [string, "null"], format: date }
+        account_id: { type: [string, "null"], format: uuid }
+        transaction_id: { type: [string, "null"], format: uuid }
+        reminder_days:
+          type: array
+          items: { type: integer, enum: [7, 3] }
+          description: The expense's current reminder choice.
+        default_account_id:
+          type: [string, "null"]
+          format: uuid
+          description: The expense's current default "Paid from" account (D42), for preselection when paying.
+        version: { type: integer, format: int64 }
+    RecurringMonth:
+      type: object
+      required: [month, currency, today, totals, payments]
+      properties:
+        month: { type: string, example: "2026-12" }
+        currency: { type: string, enum: [KES] }
+        today: { type: string, format: date, description: "The user's today, used for `overdue`." }
+        totals:
+          type: object
+          required: [expected, paid, pending, overdue]
+          properties:
+            expected: { $ref: "#/components/schemas/Money" }
+            paid: { $ref: "#/components/schemas/Money" }
+            pending: { $ref: "#/components/schemas/Money" }
+            overdue: { $ref: "#/components/schemas/Money" }
+        payments:
+          type: array
+          items: { $ref: "#/components/schemas/RecurringPayment" }
+    CreateRecurringExpenseRequest:
+      type: object
+      additionalProperties: false
+      required: [name, amount, category_id, due_day]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 1
+        currency: { type: string, enum: [KES], default: KES }
+        category_id: { type: string, format: uuid }
+        frequency: { type: string, enum: [monthly], default: monthly }
+        due_day: { type: integer, minimum: 1, maximum: 31 }
+        first_month: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+        notes: { type: string, maxLength: 5000 }
+        reminders_enabled: { type: boolean, default: true, description: Both reminders on (true) or off (false). }
+        reminder_days:
+          type: array
+          items: { type: integer, enum: [7, 3] }
+          description: Chooses reminders individually; takes precedence over reminders_enabled.
+        default_account_id:
+          type: string
+          format: uuid
+          description: "Optional default \"Paid from\" account: an active M-Pesa, bank or cash account of the user in KES. Not an investment. Creating the schedule posts nothing."
+    UpdateRecurringExpenseRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 1
+        category_id: { type: string, format: uuid }
+        due_day: { type: integer, minimum: 1, maximum: 31 }
+        notes: { type: [string, "null"], maxLength: 5000 }
+        reminders_enabled: { type: boolean }
+        reminder_days:
+          type: array
+          items: { type: integer, enum: [7, 3] }
+        default_account_id:
+          type: [string, "null"]
+          format: uuid
+          description: Replaces the default "Paid from" account; null clears it. Checked only when it changes.
+        version: { type: integer, format: int64 }
+    RecurringUpcoming:
+      type: object
+      required: [today, through, payments]
+      properties:
+        today: { type: string, format: date }
+        through: { type: string, format: date }
+        payments:
+          type: array
+          items: { $ref: "#/components/schemas/RecurringPayment" }
+    PayRecurringPaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id]
+      properties:
+        account_id: { type: string, format: uuid, description: The everyday account the bill was paid from. }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          minimum: 1
+          description: Actual amount paid; defaults to the expected amount.
+        payment_date: { type: string, format: date }
+        category_id: { type: string, format: uuid }
+        notes: { type: string, maxLength: 5000 }
+
+    # ---- dashboard
+    Dashboard:
+      type: object
+      required: [month, currency, total_balance, liquid_balance, available_to_spend, investment_value, total_assets, total_liabilities, net_worth, monthly_income, monthly_expenses, net_cash_flow, accounts, recent_transactions, spending_by_category]
+      properties:
+        month: { type: string, example: "2026-12" }
+        currency: { type: string, enum: [KES] }
+        total_balance:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Sum of everyday account balances (same as liquid_balance; kept for v0.2 clients).
+        liquid_balance:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Everyday money (M-Pesa, bank, cash).
+        available_to_spend:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Liquid money only; never includes investments.
+        investment_value:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Current value of all investments.
+        total_assets:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Sum of all asset ledger accounts (= liquid_balance + investment_value).
+        total_liabilities:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Sum of liability accounts (none exist until debts are added).
+        net_worth:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: total_assets − total_liabilities.
+        monthly_income: { $ref: "#/components/schemas/Money" }
+        monthly_expenses: { $ref: "#/components/schemas/Money" }
+        net_cash_flow:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: monthly_income − monthly_expenses.
+        accounts:
+          type: array
+          description: Active accounts with current balances.
+          items:
+            type: object
+            required: [id, name, kind, balance]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              kind: { $ref: "#/components/schemas/AccountKind" }
+              balance: { $ref: "#/components/schemas/Money" }
+        recent_transactions:
+          type: array
+          description: Up to 10 most recent transactions (any month).
+          items: { $ref: "#/components/schemas/Transaction" }
+        spending_by_category:
+          type: array
+          description: Net expense per category in the month (refunds/reversals netted), largest first; zero rows omitted.
+          items:
+            type: object
+            required: [category_id, name, amount]
+            properties:
+              category_id: { type: string, format: uuid }
+              name: { type: string }
+              icon: { type: [string, "null"] }
+              color: { type: [string, "null"] }
+              amount: { $ref: "#/components/schemas/Money" }

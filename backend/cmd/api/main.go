@@ -10,10 +10,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/l-tting/moneta/backend/internal/app"
 	"github.com/l-tting/moneta/backend/internal/config"
 	"github.com/l-tting/moneta/backend/internal/platform/database"
 	"github.com/l-tting/moneta/backend/internal/platform/logging"
+	"github.com/l-tting/moneta/backend/internal/recurring"
 	"github.com/l-tting/moneta/backend/internal/server"
 )
 
@@ -43,7 +46,14 @@ func run() error {
 	defer pool.Close()
 	logger.Info("connected to database")
 
-	srv := server.New(cfg.HTTP, server.NewHandler(server.Deps{Logger: logger, DB: pool}), logger)
+	handler, err := app.NewHandler(pool, cfg.Auth, logger)
+	if err != nil {
+		return err
+	}
+	srv := server.New(cfg.HTTP, handler, logger)
+
+	// Keeps recurring payment records generated server-side (D36).
+	go recurring.RunGenerator(ctx, pool, logger, 6*time.Hour)
 
 	serveErr := make(chan error, 1)
 	go func() {
